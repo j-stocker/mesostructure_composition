@@ -261,7 +261,9 @@ def _place_voids_in_grain_fast(grain, target_vol, rng_seed, img_size=1,
                                 pore_placement: str = "int",
                                 void_fraction_mode: str = "clipped",
                                 all_grains_arr=None,
-                                pore_radius_factor: float = 0.15):
+                                pore_radius_factor: float = 0.15,
+                                max_iter: int = 800,
+                                max_consecutive: int = None):
     local_rng = np.random.default_rng(rng_seed)
     px, py, pz, pr = grain
 
@@ -272,7 +274,8 @@ def _place_voids_in_grain_fast(grain, target_vol, rng_seed, img_size=1,
     cum_vol    = 0.0
 
     consecutive_failures = 0
-    max_consecutive      = 50
+    if max_consecutive is None:
+        max_consecutive = 200 if pore_placement == "ext" else 50
 
     n_cands = 300
     phi_buf   = np.empty(n_cands)
@@ -287,7 +290,11 @@ def _place_voids_in_grain_fast(grain, target_vol, rng_seed, img_size=1,
 
         pore_r = local_rng.lognormal(math.log(pr * pore_radius_factor), 0.4)
         pore_r = float(np.clip(pore_r, 0.1 * pr, 0.35 * pr))
-
+        # Shrink pore to fit remaining budget if close to done
+        remaining_now = target_vol - cum_vol
+        max_r_from_budget = (remaining_now / (4/3 * math.pi)) ** (1/3)
+        if pore_r > max_r_from_budget and max_r_from_budget > 0.05 * pr:
+            pore_r = max_r_from_budget
         if pore_placement == "int":
             # Void fully inside grain — intersection == full sphere in both modes
             pore_vol = 4/3 * math.pi * pore_r**3
@@ -730,7 +737,7 @@ def gen_struct_combined_2or3D(
         sigma_ln = math.sqrt(math.log(1 + rad_dev**2))
         using_existing_geometry = existing_ap_xyzr is not None
 
-
+        existing_area = 0.0
         if using_existing_geometry:
 
             print("Loading existing AP geometry...")
@@ -759,7 +766,7 @@ def gen_struct_combined_2or3D(
                     y > r and y < img_size-r
                 ) else clipped_circle_area(x, y, r)
 
-                solid_area += area
+                existing_area += area
 
             print(f"  Loaded grains: {len(circles)}")
             print(f"  Porous grains: {len(porous_circles)}")
@@ -838,7 +845,17 @@ def gen_struct_combined_2or3D(
 
         save_xyzr(circles, AP_xyzr, img_size, physical_size)
         if mwd_tolerance is not None:
-            radii = np.array([r for (x, y, r) in circles])
+            if using_existing_geometry:
+                existing_count = len(load_xyzr(
+                    existing_ap_xyzr,
+                    physical_size,
+                    img_size,
+                    dim=2,
+                ))
+                new_particles = circles[existing_count:]
+                radii = np.array([r for (x, y, r) in new_particles])
+            else:
+                radii = np.array([r for (x, y, r) in circles])
             mwd_actual = mean_weight_diameter(AP_xyzr, radii=radii) * (physical_size / img_size)
             print(f"\nMWD check: {mwd_actual:.4e} m (target {mwd_target:.4e} m)")
             if abs(mwd_actual - mwd_target) > mwd_tolerance:
@@ -1104,7 +1121,7 @@ def gen_struct_combined_2or3D(
         print(f"  Error:                  {abs(void_frac_domain - void_fraction):.2e}")
         print(f"  Note: in clipped mode, numerator = grain∩void intersection area only")
         print(f"{'='*60}\n")
-
+        
         if pore_placement != "htpb_only" and vol_percent_porous > 0 and len(porous_circles) > 0:
             fracs = per_grain_placed / grain_areas
             print(f"  Per-grain void fraction - min: {fracs.min():.3f}  "
@@ -1188,7 +1205,7 @@ def gen_struct_combined_2or3D(
         sigma_ln = math.sqrt(math.log(1 + rad_dev**2))
         using_existing_geometry = existing_ap_xyzr is not None
 
-
+        existing_vol = 0.0
         if using_existing_geometry:
 
             print("Loading existing AP geometry...")
@@ -1218,7 +1235,7 @@ def gen_struct_combined_2or3D(
                     else clipped_sphere_volume(x, y, z, r)
                 )
 
-                solid_vol += vol
+                existing_vol += vol
 
             print(f"  Loaded grains: {len(spheres)}")
             print(f"  Porous grains: {len(porous_spheres)}")
@@ -1323,7 +1340,17 @@ def gen_struct_combined_2or3D(
         # ---- MWD check ----
         save_xyzr(spheres, AP_xyzr, img_size, physical_size)
         if mwd_tolerance is not None:
-            radii = np.array([r for (x,y,z,r) in spheres])
+            if using_existing_geometry:
+                existing_count = len(load_xyzr(
+                    existing_ap_xyzr,
+                    physical_size,
+                    img_size,
+                    dim=3,
+                ))
+                new_particles = spheres[existing_count:]
+                radii = np.array([r for (x, y, z, r) in new_particles])
+            else:
+                radii = np.array([r for (x, y, z, r) in spheres])
             mwd_actual = mean_weight_diameter(AP_xyzr, radii=radii) * (physical_size / img_size)
             print(f"\nMWD check: {mwd_actual:.4e} m (target {mwd_target:.4e} m)")
             if abs(mwd_actual - mwd_target) > mwd_tolerance:
@@ -1331,261 +1358,277 @@ def gen_struct_combined_2or3D(
                 return None
 
         # ---- Void placement — three modes ----
-        if pore_placement == "htpb_only":
-            print(f"\\nPlacing voids in HTPB binder space (htpb_only, "
-                  f"mode={void_fraction_mode})...")
-            ref_pr = img_r(mean_rad_porous)
- 
-            # Fixed grain array — centres are outside all grains in both modes.
-            all_grains_arr_3d = np.array(spheres, dtype=float)  # (N, 4): x, y, z, r
- 
-            # Spatial grid for placed voids only (void–void overlap).
-            void_grid_3d = [[[[] for _ in range(n_cells)]
-                              for __ in range(n_cells)]
-                             for ___ in range(n_cells)]
-            for vi, (vx_, vy_, vz_, vr_) in enumerate(voids):
-                vci, vcj, vck = cell_coords(vx_, vy_, vz_)
-                void_grid_3d[vci][vcj][vck].append(vi)
- 
-            def nearby_voids_3d_fast(x, y, z, r_query):
-                max_vr = ref_pr * 0.35
-                window = max(1, math.ceil((r_query + max_vr) / cell_size))
-                cx, cy, cz = cell_coords(x, y, z)
-                result = []
-                for i in range(max(0, cx - window), min(n_cells, cx + window + 1)):
-                    for j in range(max(0, cy - window), min(n_cells, cy + window + 1)):
-                        for k in range(max(0, cz - window), min(n_cells, cz + window + 1)):
-                            for vi in void_grid_3d[i][j][k]:
-                                result.append(voids[vi])
-                return result
- 
-            n_batch = 512
-            consecutive_failures = 0
-            max_consecutive = 200
- 
-            # Pre-extract grain columns for broadcasting
-            if len(all_grains_arr_3d) > 0:
-                gx3 = all_grains_arr_3d[:, 0]
-                gy3 = all_grains_arr_3d[:, 1]
-                gz3 = all_grains_arr_3d[:, 2]
-                gr3 = all_grains_arr_3d[:, 3]
-            else:
-                gx3 = gy3 = gz3 = gr3 = np.empty(0)
- 
-            while current_void_vol < target_void_vol:
-                if consecutive_failures >= max_consecutive:
-                    print("WARNING: could not place more htpb voids without overlap.")
-                    break
- 
-                pore_r = float(np.clip(
-                    rng.lognormal(math.log(ref_pr * pore_radius_factor), 0.4),
-                    0.1 * ref_pr, 0.35 * ref_pr))
- 
-                full_sphere_vol = 4/3 * math.pi * pore_r**3
-                remaining = target_void_vol - current_void_vol
-                if full_sphere_vol > remaining and void_fraction_mode == "unclipped":
-                    break
- 
-                # --- Sample candidates ---
-                vxs = rng.uniform(pore_r, img_size - pore_r, n_batch)
-                vys = rng.uniform(pore_r, img_size - pore_r, n_batch)
-                vzs = rng.uniform(pore_r, img_size - pore_r, n_batch)
- 
-                # --- Grain rejection (vectorized) ---
-                # Centers must be strictly outside every AP grain surface in both modes.
-                if len(gx3) > 0:
-                    dx3d = vxs[:, None] - gx3[None, :]   # (n_batch, N_grains)
-                    dy3d = vys[:, None] - gy3[None, :]
-                    dz3d = vzs[:, None] - gz3[None, :]
-                    dist2_grains = dx3d**2 + dy3d**2 + dz3d**2
-                    vmask = np.all(dist2_grains >= gr3[None, :]**2, axis=1)
+        try: 
+            if pore_placement == "htpb_only":
+                print(f"\\nPlacing voids in HTPB binder space (htpb_only, "
+                    f"mode={void_fraction_mode})...")
+                ref_pr = img_r(mean_rad_porous)
+    
+                # Fixed grain array — centres are outside all grains in both modes.
+                all_grains_arr_3d = np.array(spheres, dtype=float)  # (N, 4): x, y, z, r
+    
+                # Spatial grid for placed voids only (void–void overlap).
+                void_grid_3d = [[[[] for _ in range(n_cells)]
+                                for __ in range(n_cells)]
+                                for ___ in range(n_cells)]
+                for vi, (vx_, vy_, vz_, vr_) in enumerate(voids):
+                    vci, vcj, vck = cell_coords(vx_, vy_, vz_)
+                    void_grid_3d[vci][vcj][vck].append(vi)
+    
+                def nearby_voids_3d_fast(x, y, z, r_query):
+                    max_vr = ref_pr * 0.35
+                    window = max(1, math.ceil((r_query + max_vr) / cell_size))
+                    cx, cy, cz = cell_coords(x, y, z)
+                    result = []
+                    for i in range(max(0, cx - window), min(n_cells, cx + window + 1)):
+                        for j in range(max(0, cy - window), min(n_cells, cy + window + 1)):
+                            for k in range(max(0, cz - window), min(n_cells, cz + window + 1)):
+                                for vi in void_grid_3d[i][j][k]:
+                                    result.append(voids[vi])
+                    return result
+    
+                n_batch = 512
+                consecutive_failures = 0
+                max_consecutive = 200
+    
+                # Pre-extract grain columns for broadcasting
+                if len(all_grains_arr_3d) > 0:
+                    gx3 = all_grains_arr_3d[:, 0]
+                    gy3 = all_grains_arr_3d[:, 1]
+                    gz3 = all_grains_arr_3d[:, 2]
+                    gr3 = all_grains_arr_3d[:, 3]
                 else:
-                    vmask = np.ones(n_batch, dtype=bool)
- 
-                valid_idx = np.where(vmask)[0]
-                if len(valid_idx) == 0:
-                    consecutive_failures += 1
-                    continue
- 
-                # --- Void–void overlap check (vectorized per valid subset) ---
-                rep_x = float(vxs[valid_idx[0]])
-                rep_y = float(vys[valid_idx[0]])
-                rep_z = float(vzs[valid_idx[0]])
-                nearby_v = nearby_voids_3d_fast(rep_x, rep_y, rep_z, pore_r)
- 
-                if nearby_v:
-                    nv_arr = np.array(nearby_v, dtype=float)
-                    nvx3 = nv_arr[:, 0]; nvy3 = nv_arr[:, 1]
-                    nvz3 = nv_arr[:, 2]; nvr3 = nv_arr[:, 3]
-                    ddx = vxs[valid_idx, None] - nvx3[None, :]
-                    ddy = vys[valid_idx, None] - nvy3[None, :]
-                    ddz = vzs[valid_idx, None] - nvz3[None, :]
-                    void_overlap = np.any(
-                        ddx**2 + ddy**2 + ddz**2 < (pore_r + nvr3[None, :])**2,
-                        axis=1)
-                    valid_idx = valid_idx[~void_overlap]
- 
-                if len(valid_idx) == 0:
-                    consecutive_failures += 1
-                    continue
- 
-                # --- Budget accounting ---
-                if void_fraction_mode == "unclipped":
-                    if full_sphere_vol > remaining:
+                    gx3 = gy3 = gz3 = gr3 = np.empty(0)
+    
+                while current_void_vol < target_void_vol:
+                    if consecutive_failures >= max_consecutive:
+                        print("WARNING: could not place more htpb voids without overlap.")
                         break
-                    pick = int(valid_idx[0])
-                    counted_vol = full_sphere_vol
- 
-                else:
-                    # "clipped": count only the binder-side portion.
-                    # counted = full_vol - sum(sphere∩grain intersections)
+    
+                    pore_r = float(np.clip(
+                        rng.lognormal(math.log(ref_pr * pore_radius_factor), 0.4),
+                        0.1 * ref_pr, 0.35 * ref_pr))
+    
+                    full_sphere_vol = 4/3 * math.pi * pore_r**3
+                    remaining = target_void_vol - current_void_vol
+                    if full_sphere_vol > remaining and void_fraction_mode == "unclipped":
+                        break
+    
+                    # --- Sample candidates ---
+                    vxs = rng.uniform(pore_r, img_size - pore_r, n_batch)
+                    vys = rng.uniform(pore_r, img_size - pore_r, n_batch)
+                    vzs = rng.uniform(pore_r, img_size - pore_r, n_batch)
+    
+                    # --- Grain rejection (vectorized) ---
+                    # Centers must be strictly outside every AP grain surface in both modes.
                     if len(gx3) > 0:
-                        vx_v = vxs[valid_idx]
-                        vy_v = vys[valid_idx]
-                        vz_v = vzs[valid_idx]
-                        dx_v = vx_v[:, None] - gx3[None, :]   # (n_valid, N_grains)
-                        dy_v = vy_v[:, None] - gy3[None, :]
-                        dz_v = vz_v[:, None] - gz3[None, :]
-                        d_v  = np.sqrt(dx_v**2 + dy_v**2 + dz_v**2)
- 
-                        # Sphere–sphere intersection volume for each (void, grain) pair
-                        overlapping = d_v < pore_r + gr3[None, :]
-                        d_safe = np.where(overlapping, np.maximum(d_v, 1e-30), 1.0)
- 
-                        h1 = (pore_r**2 - gr3[None, :]**2 + d_v**2) / (2.0 * d_safe)
-                        h1c = np.maximum(pore_r - h1,              0.0)
-                        h2c = np.maximum(gr3[None, :] - (d_v - h1), 0.0)
- 
-                        cap_void  = math.pi * h1c**2 * (3*pore_r         - h1c) / 3
-                        cap_grain = math.pi * h2c**2 * (3*gr3[None, :] - h2c) / 3
-                        lens = cap_void + cap_grain
- 
-                        fully = d_v <= np.abs(pore_r - gr3[None, :])
-                        small_r = np.minimum(pore_r, gr3[None, :])
-                        full_contained = 4/3 * math.pi * small_r**3
- 
-                        intersection = np.where(
-                            ~overlapping, 0.0,
-                            np.where(fully, full_contained, lens))
- 
-                        total_intersection = intersection.sum(axis=1)   # (n_valid,)
-                        counted_vols = np.clip(
-                            full_sphere_vol - total_intersection,
-                            0.0, full_sphere_vol)
+                        dx3d = vxs[:, None] - gx3[None, :]   # (n_batch, N_grains)
+                        dy3d = vys[:, None] - gy3[None, :]
+                        dz3d = vzs[:, None] - gz3[None, :]
+                        dist2_grains = dx3d**2 + dy3d**2 + dz3d**2
+                        vmask = np.all(dist2_grains >= gr3[None, :]**2, axis=1)
                     else:
-                        counted_vols = np.full(len(valid_idx), full_sphere_vol)
- 
-                    fits = np.where(counted_vols <= remaining)[0]
-                    if len(fits) == 0:
+                        vmask = np.ones(n_batch, dtype=bool)
+    
+                    valid_idx = np.where(vmask)[0]
+                    if len(valid_idx) == 0:
                         consecutive_failures += 1
                         continue
-                    pick = int(valid_idx[fits[0]])
-                    counted_vol = float(counted_vols[fits[0]])
- 
-                # --- Accept the void ---
-                vx_new = float(vxs[pick])
-                vy_new = float(vys[pick])
-                vz_new = float(vzs[pick])
-                voids.append((vx_new, vy_new, vz_new, pore_r))
-                vi_new = len(voids) - 1
-                vci, vcj, vck = cell_coords(vx_new, vy_new, vz_new)
-                void_grid_3d[vci][vcj][vck].append(vi_new)
-                current_void_vol += counted_vol
-                consecutive_failures = 0
- 
-                if len(voids) % 500 == 0:
-                    print(f"  Voids placed: {len(voids)}  "
-                          f"fraction of domain: {current_void_vol/total_domain_vol:.4f}")
-
-        else:
-            print(f"\nPlacing voids within porous grains (parallel, ProcessPoolExecutor, mode={pore_placement}, vf_mode={void_fraction_mode})...")
-            if vol_percent_porous > 0 and len(porous_spheres) > 0:
-                n_porous = len(porous_spheres)
-                print(f"  Porous grains: {n_porous}")
-
-                grain_vols       = np.array([4/3*math.pi*g[3]**3 for g in porous_spheres])
-                total_grain_vol  = grain_vols.sum()
-                void_budget      = target_void_vol - current_void_vol
-
-                per_grain_caps    = MAX_VOID_FRACTION_PER_GRAIN * grain_vols
-                per_grain_placed  = np.zeros(n_porous)
-
-                per_grain_budgets = np.minimum(
-                    void_budget * (grain_vols / total_grain_vol),
-                    per_grain_caps
-                )
-
-                exhausted_grains = set()
-
-                # FIX-AG: pass all_grains_arr so each worker can sum intersections
-                # across all overlapping grains in ext+clipped mode.
-                all_grains_arr = np.array(spheres)
-
-                futures_map = {}
-                with concurrent.futures.ProcessPoolExecutor() as executor:
-                    for grain_idx, grain in enumerate(porous_spheres):
-                        if current_void_vol >= target_void_vol:
+    
+                    # --- Void–void overlap check (vectorized per valid subset) ---
+                    rep_x = float(vxs[valid_idx[0]])
+                    rep_y = float(vys[valid_idx[0]])
+                    rep_z = float(vzs[valid_idx[0]])
+                    nearby_v = nearby_voids_3d_fast(rep_x, rep_y, rep_z, pore_r)
+    
+                    if nearby_v:
+                        nv_arr = np.array(nearby_v, dtype=float)
+                        nvx3 = nv_arr[:, 0]; nvy3 = nv_arr[:, 1]
+                        nvz3 = nv_arr[:, 2]; nvr3 = nv_arr[:, 3]
+                        ddx = vxs[valid_idx, None] - nvx3[None, :]
+                        ddy = vys[valid_idx, None] - nvy3[None, :]
+                        ddz = vzs[valid_idx, None] - nvz3[None, :]
+                        void_overlap = np.any(
+                            ddx**2 + ddy**2 + ddz**2 < (pore_r + nvr3[None, :])**2,
+                            axis=1)
+                        valid_idx = valid_idx[~void_overlap]
+    
+                    if len(valid_idx) == 0:
+                        consecutive_failures += 1
+                        continue
+    
+                    # --- Budget accounting ---
+                    if void_fraction_mode == "unclipped":
+                        if full_sphere_vol > remaining:
                             break
-                        seed = int(rng.integers(0, 2**31))
-                        fut = executor.submit(
-                            _place_voids_in_grain_fast,
-                            grain, per_grain_budgets[grain_idx],
-                            seed, img_size, pore_placement, void_fraction_mode,
-                            all_grains_arr,   # FIX-AG: was None
-                            pore_radius_factor,
-                        )
-                        futures_map[fut] = grain_idx
-
-                    for fut in concurrent.futures.as_completed(futures_map):
-                        grain_idx = futures_map[fut]
-                        new_voids, vol_added = fut.result()
-                        voids.extend(new_voids)
-                        current_void_vol += vol_added
-                        per_grain_placed[grain_idx] += vol_added
-                        if per_grain_placed[grain_idx] >= per_grain_caps[grain_idx]:
-                            exhausted_grains.add(grain_idx)
-                        elif vol_added == 0:
-                            exhausted_grains.add(grain_idx)
-                        if len(voids) % 1000 < len(new_voids):
-                            print(f"  Voids placed: {len(voids)}  fraction of domain: {current_void_vol/total_domain_vol:.4f} / {void_fraction:.4f}")
-
-                print(f"  Void fraction of domain after parallel pass: {current_void_vol/total_domain_vol:.4f}")
-
-                for _ in range(20):
-                    if current_void_vol >= target_void_vol: break
-                    active = [i for i in range(n_porous) if i not in exhausted_grains]
-                    if not active: break
-                    remaining_total = target_void_vol - current_void_vol
-                    active_vols     = grain_vols[active]
-                    redistrib       = remaining_total * (active_vols / active_vols.sum())
-
-                    progress = False
-                    for k, grain_idx in enumerate(active):
-                        if current_void_vol >= target_void_vol: break
-                        remaining_cap = per_grain_caps[grain_idx] - per_grain_placed[grain_idx]
-                        budget = min(redistrib[k], remaining_cap)
-                        if budget <= 0:
-                            exhausted_grains.add(grain_idx)
+                        pick = int(valid_idx[0])
+                        counted_vol = full_sphere_vol
+    
+                    else:
+                        # "clipped": count only the binder-side portion.
+                        # counted = full_vol - sum(sphere∩grain intersections)
+                        if len(gx3) > 0:
+                            vx_v = vxs[valid_idx]
+                            vy_v = vys[valid_idx]
+                            vz_v = vzs[valid_idx]
+                            dx_v = vx_v[:, None] - gx3[None, :]   # (n_valid, N_grains)
+                            dy_v = vy_v[:, None] - gy3[None, :]
+                            dz_v = vz_v[:, None] - gz3[None, :]
+                            d_v  = np.sqrt(dx_v**2 + dy_v**2 + dz_v**2)
+    
+                            # Sphere–sphere intersection volume for each (void, grain) pair
+                            overlapping = d_v < pore_r + gr3[None, :]
+                            d_safe = np.where(overlapping, np.maximum(d_v, 1e-30), 1.0)
+    
+                            h1 = (pore_r**2 - gr3[None, :]**2 + d_v**2) / (2.0 * d_safe)
+                            h1c = np.maximum(pore_r - h1,              0.0)
+                            h2c = np.maximum(gr3[None, :] - (d_v - h1), 0.0)
+    
+                            cap_void  = math.pi * h1c**2 * (3*pore_r         - h1c) / 3
+                            cap_grain = math.pi * h2c**2 * (3*gr3[None, :] - h2c) / 3
+                            lens = cap_void + cap_grain
+    
+                            fully = d_v <= np.abs(pore_r - gr3[None, :])
+                            small_r = np.minimum(pore_r, gr3[None, :])
+                            full_contained = 4/3 * math.pi * small_r**3
+    
+                            intersection = np.where(
+                                ~overlapping, 0.0,
+                                np.where(fully, full_contained, lens))
+    
+                            total_intersection = intersection.sum(axis=1)   # (n_valid,)
+                            counted_vols = np.clip(
+                                full_sphere_vol - total_intersection,
+                                0.0, full_sphere_vol)
+                        else:
+                            counted_vols = np.full(len(valid_idx), full_sphere_vol)
+    
+                        fits = np.where(counted_vols <= remaining)[0]
+                        if len(fits) == 0:
+                            consecutive_failures += 1
                             continue
-                        new_voids, vol_added = _place_voids_in_grain_fast(
-                            porous_spheres[grain_idx], budget,
-                            int(rng.integers(0, 2**31)), img_size=img_size,
-                            pore_placement=pore_placement,
-                            void_fraction_mode=void_fraction_mode,
-                            all_grains_arr=all_grains_arr,   # FIX-AG: was missing
-                            pore_radius_factor=pore_radius_factor)
-                        voids.extend(new_voids)
-                        current_void_vol += vol_added
-                        per_grain_placed[grain_idx] += vol_added
-                        if vol_added > 0:
-                            progress = True
-                        if per_grain_placed[grain_idx] >= per_grain_caps[grain_idx]:
-                            exhausted_grains.add(grain_idx)
-                        elif vol_added == 0:
-                            exhausted_grains.add(grain_idx)
-                    if not progress:
-                        print("WARNING: could not place more voids without overlap.")
-                        break
+                        pick = int(valid_idx[fits[0]])
+                        counted_vol = float(counted_vols[fits[0]])
+    
+                    # --- Accept the void ---
+                    vx_new = float(vxs[pick])
+                    vy_new = float(vys[pick])
+                    vz_new = float(vzs[pick])
+                    voids.append((vx_new, vy_new, vz_new, pore_r))
+                    vi_new = len(voids) - 1
+                    vci, vcj, vck = cell_coords(vx_new, vy_new, vz_new)
+                    void_grid_3d[vci][vcj][vck].append(vi_new)
+                    current_void_vol += counted_vol
+                    consecutive_failures = 0
+    
+                    if len(voids) % 500 == 0:
+                        print(f"  Voids placed: {len(voids)}  "
+                            f"fraction of domain: {current_void_vol/total_domain_vol:.4f}")
+
+            else:
+                print(f"\nPlacing voids within porous grains (parallel, ProcessPoolExecutor, mode={pore_placement}, vf_mode={void_fraction_mode})...")
+                if vol_percent_porous > 0 and len(porous_spheres) > 0:
+                    n_porous = len(porous_spheres)
+                    print(f"  Porous grains: {n_porous}")
+
+                    grain_vols       = np.array([4/3*math.pi*g[3]**3 for g in porous_spheres])
+                    total_grain_vol  = grain_vols.sum()
+                    void_budget      = target_void_vol - current_void_vol
+
+                    per_grain_caps    = MAX_VOID_FRACTION_PER_GRAIN * grain_vols
+                    per_grain_placed  = np.zeros(n_porous)
+
+                    per_grain_budgets = np.minimum(
+                        void_budget * (grain_vols / total_grain_vol),
+                        per_grain_caps
+                    )
+
+                    exhausted_grains = set()
+
+                    # FIX-AG: pass all_grains_arr so each worker can sum intersections
+                    # across all overlapping grains in ext+clipped mode.
+                    all_grains_arr = np.array(spheres)
+
+                    futures_map = {}
+                    with concurrent.futures.ProcessPoolExecutor() as executor:
+                        for grain_idx, grain in enumerate(porous_spheres):
+                            if current_void_vol >= target_void_vol:
+                                break
+                            seed = int(rng.integers(0, 2**31))
+                            fut = executor.submit(
+                                _place_voids_in_grain_fast,
+                                grain, per_grain_budgets[grain_idx],
+                                seed, img_size, pore_placement, void_fraction_mode,
+                                all_grains_arr,   # FIX-AG: was None
+                                pore_radius_factor, max_iter = 3000, max_consecutive = 500
+                            )
+                            futures_map[fut] = grain_idx
+
+                        for fut in concurrent.futures.as_completed(futures_map):
+                            grain_idx = futures_map[fut]
+                            new_voids, vol_added = fut.result()
+                            voids.extend(new_voids)
+                            current_void_vol += vol_added
+                            per_grain_placed[grain_idx] += vol_added
+                            if per_grain_placed[grain_idx] >= per_grain_caps[grain_idx]:
+                                exhausted_grains.add(grain_idx)
+                            elif vol_added == 0:
+                                exhausted_grains.add(grain_idx)
+                            if len(voids) % 1000 < len(new_voids):
+                                print(f"  Voids placed: {len(voids)}  fraction of domain: {current_void_vol/total_domain_vol:.4f} / {void_fraction:.4f}")
+
+                    print(f"  Void fraction of domain after parallel pass: {current_void_vol/total_domain_vol:.4f}")
+
+                    no_progress_rounds = 0
+                    for _ in range(50):
+                        if current_void_vol >= target_void_vol: break
+                        active = [i for i in range(n_porous) if i not in exhausted_grains]
+                        if not active: break
+                        remaining_total = target_void_vol - current_void_vol
+                        active_vols = grain_vols[active]
+                        redistrib = remaining_total * (active_vols / active_vols.sum())
+                        order = sorted(range(len(active)), key=lambda k: grain_vols[active[k]], reverse=True)
+
+                        progress = False
+                        for k in order:
+                            grain_idx = active[k]
+                            if current_void_vol >= target_void_vol: break
+                            remaining_cap = per_grain_caps[grain_idx] - per_grain_placed[grain_idx]
+                            budget = min(redistrib[k], remaining_cap, target_void_vol - current_void_vol)
+                            if budget <= 0:
+                                exhausted_grains.add(grain_idx)
+                                continue
+                            new_voids, vol_added = _place_voids_in_grain_fast(
+                                porous_spheres[grain_idx], budget,
+                                int(rng.integers(0, 2**31)), img_size=img_size,
+                                pore_placement=pore_placement,
+                                void_fraction_mode=void_fraction_mode,
+                                all_grains_arr=all_grains_arr,
+                                pore_radius_factor=pore_radius_factor,
+                                max_iter=3000,
+                                max_consecutive=500)
+                            voids.extend(new_voids)
+                            current_void_vol += vol_added
+                            per_grain_placed[grain_idx] += vol_added
+                            if vol_added > 0:
+                                progress = True
+                            if per_grain_placed[grain_idx] >= per_grain_caps[grain_idx]:
+                                exhausted_grains.add(grain_idx)
+
+                        if not progress:
+                            no_progress_rounds += 1
+                            if no_progress_rounds >= 3:
+                                print("WARNING: could not place more voids without overlap.")
+                                break
+                        else:
+                            no_progress_rounds = 0
+        except KeyboardInterrupt:
+            print("\nKeyboardInterrupt caught — saving partial results...")
+        finally:
+            save_xyzr(spheres, AP_xyzr, img_size, physical_size)
+            save_xyzr(voids, void_xyzr, img_size, physical_size)
+            print(f"  Partial AP saved:   {AP_xyzr}  ({len(spheres)} grains)")
+            print(f"  Partial void saved: {void_xyzr}  ({len(voids)} voids)")
 
         void_frac_domain = current_void_vol / total_domain_vol
         print(f"\n{'='*60}")
@@ -1600,8 +1643,8 @@ def gen_struct_combined_2or3D(
         if pore_placement != "htpb_only" and vol_percent_porous > 0 and len(porous_spheres) > 0:
             fracs = per_grain_placed / grain_vols
             print(f"  Per-grain void fraction - min: {fracs.min():.3f}  "
-                  f"max: {fracs.max():.3f}  mean: {fracs.mean():.3f}  "
-                  f"std: {fracs.std():.3f}")
+                f"max: {fracs.max():.3f}  mean: {fracs.mean():.3f}  "
+                f"std: {fracs.std():.3f}")
             over = np.sum(fracs > MAX_VOID_FRACTION_PER_GRAIN + 1e-9)
             if over:
                 print(f"  WARNING: {over} grain(s) exceed the {MAX_VOID_FRACTION_PER_GRAIN*100:.0f}% cap!")
@@ -1702,7 +1745,7 @@ def _run_one_attempt(args):
             if os.path.exists(path): os.remove(path)
         return None
 
-    ap_vol = compute_ap_volume_fraction_clipped(ap_xyzr, physical_size, dim=dim)
+    ap_vol = compute_ap_volume_fraction_clipped(ap_xyzr, physical_size, dim=dim) #+ 36.2 #HARD CODED CHANGE LATER
     target_ap_vol = (vol_percent_solid + vol_percent_hollow + vol_percent_porous)
 
     mwd_error = abs(mwd - mwd_target)
@@ -1887,48 +1930,51 @@ def plot_from_xyzr(ap_xyzr_path, void_xyzr_path, save_path,
         plt.close(fig)
 
 
-# ---------------------------------------------------------------------------
+# ----------------------------------------------x-----------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
 def main():
-    '''
+    
     generate_structures_with_target_mwd(
-        'test_files',
+        '50x200_domains',
         target_mwd=4.0e-6,
-        base_name="htpb_only_clipped_4um_vf03_ap55",
+        base_name="nonvoid_200_cubic_4um",
         dim=3,
-        physical_size=50e-6,
-        mean_rad_porous = 2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
+        physical_size=200e-6,
+        mean_rad_porous = 2.2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
         mean_rad_hollow = 2.2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
-        mean_rad_solid=2e-6,
-        void_fraction=0.03,
-        vol_percent_porous=0.55,
-        vol_percent_hollow=0.0,
-        mwd_tolerance=0.2e-6,
-        n_workers=4,
-        pore_placement='htpb_only',
-        void_fraction_mode="clipped",
-    ) '''
-    generate_structures_with_target_mwd(
-        'test_files',
-        target_mwd=4.0e-6,
-        base_name="ext_clipped_4um_vf03_ap55",
-        dim=3,
-        physical_size=50e-6,
-        mean_rad_porous = 2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
-        mean_rad_hollow = 2.2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
-        mean_rad_solid=2e-6,
-        void_fraction=0.03,
+        mean_rad_solid=2.2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
+        void_fraction=0.0,
+        vol_percent_solid=0.0,
         vol_percent_porous=0.55,
         vol_percent_hollow=0.0,
         mwd_tolerance=0.2e-6,
         n_workers=4,
         pore_placement='ext',
+        void_fraction_mode="unclipped",
+    ) 
+    '''
+    generate_structures_with_target_mwd(
+        'experimental',
+        target_mwd=20e-6,
+        base_name="20_60_130_um_600um_domain_combined",
+        dim=3,
+        physical_size=600e-6,
+        mean_rad_porous = 10e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
+        mean_rad_hollow = 2.2e-6 / (1.2 * math.exp(math.sqrt(math.log(1 + 0.4 ** 2)) ** 2)),
+        mean_rad_solid=50e-6,
+        void_fraction=0.0,
+        vol_percent_porous=0.73,#-0.362,
+        vol_percent_hollow=0.0,
+        mwd_tolerance=1000e-6,
+        n_workers=4,
+        pore_placement='ext',
         void_fraction_mode="clipped",
-        # existing_ap_xyzr="base_ap/base_4um_ap55_00_AP.xyzr"
+        rad_dev=0.1,
+        existing_ap_xyzr="experimental/60_130_um_600um_domain_00_AP.xyzr",
         
-    ) # existing_ap_xyzr="existing_ap.xyzr",
+    ) '''
     
     
 

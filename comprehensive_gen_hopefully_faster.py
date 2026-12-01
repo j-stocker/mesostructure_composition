@@ -19,10 +19,10 @@ GUIDED_ONSET       = 0.18
 GUIDED_BATCH       = 256
 BASE_ATTEMPTS      = 200
 ATTEMPT_SCALE      = 5.0
-MAX_ATTEMPTS_CAP   = 1500
+MAX_ATTEMPTS_CAP   = 500
 STALL_WINDOW       = 30
-STALL_THRESHOLD    = 1000
-STALL_BOOST_MULT   = 3   # multiplier on MAX_ATTEMPTS_CAP once stall is detected
+STALL_THRESHOLD    = 300
+STALL_BOOST_MULT   = 2   # multiplier on MAX_ATTEMPTS_CAP once stall is detected
 
 # Pre-allocation chunk size for dynamic arrays
 _ALLOC_CHUNK = 65536
@@ -41,12 +41,14 @@ class DynamicArray:
         self._data  = np.empty((initial, ncols), dtype=dtype)
         self._count = 0
         self._ncols = ncols
+        self.max_radius = 0.0
 
     def append(self, row):
         if self._count == len(self._data):
             self._data = np.resize(self._data, (len(self._data) * 2, self._ncols))
         self._data[self._count] = row
         self._count += 1
+        self.max_radius = max(self.max_radius, row[-1])
 
     @property
     def arr(self):
@@ -165,7 +167,8 @@ def _neighbor_indices_2d(ci, cj, window, n_cells, grid):
 
 
 def find_first_valid_3d(cands_x, cands_y, cands_z, r, spheres_arr, factor=0.98,
-                        grid=None, cell_size=None, n_cells=None, cell_counts=None):
+                        grid=None, cell_size=None, n_cells=None, cell_counts=None,
+                        max_existing_radius=None):
     """
     Check each candidate against neighbours only (when grid provided),
     falling back to full scan if not.  Returns index into cands arrays or None.
@@ -174,7 +177,9 @@ def find_first_valid_3d(cands_x, cands_y, cands_z, r, spheres_arr, factor=0.98,
         return 0 if len(cands_x) > 0 else None
 
     if grid is not None:
-        window = max(1, math.ceil(2 * r / cell_size) + 1)
+        if max_existing_radius is None:
+            max_existing_radius = float(np.max(spheres_arr[:, 3]))
+        window = max(1, math.ceil((r + max_existing_radius) * factor / cell_size) + 1)
         for i in range(len(cands_x)):
             cx = cands_x[i]; cy = cands_y[i]; cz = cands_z[i]
             ci = max(0, min(n_cells - 1, int(cx // cell_size)))
@@ -203,12 +208,15 @@ def find_first_valid_3d(cands_x, cands_y, cands_z, r, spheres_arr, factor=0.98,
 
 
 def find_first_valid_2d(cands_x, cands_y, r, circles_arr, factor=0.98,
-                        grid=None, cell_size=None, n_cells=None):
+                        grid=None, cell_size=None, n_cells=None,
+                        max_existing_radius=None):
     if len(circles_arr) == 0:
         return 0 if len(cands_x) > 0 else None
 
     if grid is not None:
-        window = max(1, math.ceil(2 * r / cell_size) + 1)
+        if max_existing_radius is None:
+            max_existing_radius = float(np.max(circles_arr[:, 2]))
+        window = max(1, math.ceil((r + max_existing_radius) * factor / cell_size) + 1)
         for i in range(len(cands_x)):
             cx = cands_x[i]; cy = cands_y[i]
             ci = max(0, min(n_cells - 1, int(cx // cell_size)))
@@ -619,7 +627,8 @@ def gen_struct_combined_2or3D(
                     if cell_counts[cx_c, cy_c] > 15: continue
                     if find_first_valid_2d(np.array([x]), np.array([y]),
                                            r, circles_dyn.arr, 0.999,
-                                           grid, cell_size, n_cells) is not None:
+                                           grid, cell_size, n_cells,
+                                           circles_dyn.max_radius) is not None:
                         circles.append((x, y, r))
                         circles_dyn.append([x, y, r])
                         grid[cx_c][cy_c].append(len(circles)-1)
@@ -655,7 +664,9 @@ def gen_struct_combined_2or3D(
                     cx_arr = cx_arr[cf]; cy_arr = cy_arr[cf]
                     if len(cx_arr) == 0: continue
                     idx = find_first_valid_2d(cx_arr, cy_arr, r, circles_dyn.arr,
-                                             grid=grid, cell_size=cell_size, n_cells=n_cells)
+                                             factor=0.999, grid=grid,
+                                             cell_size=cell_size, n_cells=n_cells,
+                                             max_existing_radius=circles_dyn.max_radius)
                     if idx is not None:
                         return float(cx_arr[idx]), float(cy_arr[idx])
                 return None
@@ -685,7 +696,8 @@ def gen_struct_combined_2or3D(
                             if cell_counts[cx_c, cy_c] > cap: continue
                             if find_first_valid_2d(np.array([x]), np.array([y]),
                                                    r, circles_dyn.arr, 0.999,
-                                                   grid, cell_size, n_cells) is not None:
+                                                   grid, cell_size, n_cells,
+                                                   circles_dyn.max_radius) is not None:
                                 result = (x, y); break
 
                     # FIX: was incorrectly calling _guided_pass_3d (bug in original)
@@ -711,7 +723,8 @@ def gen_struct_combined_2or3D(
                         if cell_counts[cx_c, cy_c] > cap: continue
                         if find_first_valid_2d(np.array([x]), np.array([y]),
                                                r, circles_dyn.arr, 0.999,
-                                               grid, cell_size, n_cells) is not None:
+                                               grid, cell_size, n_cells,
+                                               circles_dyn.max_radius) is not None:
                             result = (x, y); break
 
                 if result is not None:
@@ -1250,7 +1263,8 @@ def gen_struct_combined_2or3D(
                     if cell_counts[ci, cj, ck] > 20: continue
                     if find_first_valid_3d(np.array([x]), np.array([y]), np.array([z]),
                                            r, spheres_dyn.arr, 0.98,
-                                           grid, cell_size, n_cells, cell_counts) is not None:
+                                           grid, cell_size, n_cells, cell_counts,
+                                           spheres_dyn.max_radius) is not None:
                         spheres.append((x, y, z, r))
                         spheres_dyn.append([x, y, z, r])
                         grid[ci][cj][ck].append(len(spheres)-1)
@@ -1288,7 +1302,8 @@ def gen_struct_combined_2or3D(
                     if len(cx_arr) == 0: continue
                     idx = find_first_valid_3d(cx_arr, cy_arr, cz_arr, r, spheres_dyn.arr,
                                               grid=grid, cell_size=cell_size,
-                                              n_cells=n_cells, cell_counts=cell_counts)
+                                              n_cells=n_cells, cell_counts=cell_counts,
+                                              max_existing_radius=spheres_dyn.max_radius)
                     if idx is not None:
                         return float(cx_arr[idx]), float(cy_arr[idx]), float(cz_arr[idx])
                 return None
@@ -1319,7 +1334,8 @@ def gen_struct_combined_2or3D(
                             if cell_counts[ci, cj, ck] > cap: continue
                             if find_first_valid_3d(np.array([x]), np.array([y]),
                                                    np.array([z]), r, spheres_dyn.arr, 0.98,
-                                                   grid, cell_size, n_cells, cell_counts) is not None:
+                                                   grid, cell_size, n_cells, cell_counts,
+                                                   spheres_dyn.max_radius) is not None:
                                 result = (x, y, z); break
 
                     if result is None and stalled:
@@ -1341,7 +1357,8 @@ def gen_struct_combined_2or3D(
                         if cell_counts[ci, cj, ck] > cap: continue
                         if find_first_valid_3d(np.array([x]), np.array([y]),
                                                np.array([z]), r, spheres_dyn.arr, 0.98,
-                                               grid, cell_size, n_cells, cell_counts) is not None:
+                                               grid, cell_size, n_cells, cell_counts,
+                                               spheres_dyn.max_radius) is not None:
                             result = (x, y, z); break
 
                 if result is not None:
@@ -1953,16 +1970,16 @@ def plot_from_xyzr(ap_xyzr_path, void_xyzr_path, save_path,
 
 def main():
     generate_structures_with_target_mwd(
-        '50x200_domains',
+        '50x150_domains',
         target_mwd=4.0e-6,
-        base_name="nonvoid_200_cubic_4um",
+        base_name="nonvoid_150_cubic_4um",
         dim=3,
-        physical_size=200e-6,
-        mean_rad_porous=2e-6/(1.2*math.exp(math.sqrt(math.log(1+0.4**2))**2)),
+        physical_size=150e-6,
+        mean_rad_porous=2.2e-6/(1.2*math.exp(math.sqrt(math.log(1+0.4**2))**2)),
         mean_rad_hollow=2.2e-6/(1.2*math.exp(math.sqrt(math.log(1+0.4**2))**2)),
         mean_rad_solid=2.2e-6/(1.2*math.exp(math.sqrt(math.log(1+0.4**2))**2)),
         void_fraction=0.0,
-        vol_percent_solid=0.0,
+        vol_percent_solid=0.03,
         vol_percent_porous=0.55,
         vol_percent_hollow=0.0,
         mwd_tolerance=0.2e-6,
